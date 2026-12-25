@@ -62,7 +62,12 @@ const pageTitle = title ? `${title} · ${siteInfo.title}` : siteInfo.title;
         var reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
         /* ClientRouter 换页期间置真：入场动画整体跳过，内容随交叉淡入直接出现 */
         var vtNav = false;
+        // ClientRouter 保留 window，每个 body 只绑定一次并在替换前释放。
+        var page = null;
+        var mounted = null;
         document.addEventListener('astro:before-swap', function () {
+          if (page) page.abort();
+          mounted = null;
           vtNav = true;
           document.documentElement.classList.add('no-anim');
         });
@@ -90,6 +95,7 @@ const pageTitle = title ? `${title} · ${siteInfo.title}` : siteInfo.title;
             },
             { threshold: 0.1, rootMargin: '0px 0px -6% 0px' }
           );
+          page.signal.addEventListener('abort', function () { io.disconnect(); }, { once: true });
           els.forEach(function (el) {
             if (!el.__rev) {
               el.__rev = 1;
@@ -107,6 +113,7 @@ const pageTitle = title ? `${title} · ${siteInfo.title}` : siteInfo.title;
             if (isNaN(target) || reduce || vtNav || target <= 0) return;
             var t0 = null;
             function step(t) {
+              if (!el.isConnected) return;
               if (!t0) t0 = t;
               var p = Math.min(1, (t - t0) / 900);
               el.textContent = String(Math.round(target * (1 - Math.pow(1 - p, 3))));
@@ -125,27 +132,26 @@ const pageTitle = title ? `${title} · ${siteInfo.title}` : siteInfo.title;
             return;
           }
           bar.hidden = false;
-          var ticking = false;
+          var frame = 0;
           var update = function () {
-            ticking = false;
+            frame = 0;
             var h = document.documentElement;
             var max = h.scrollHeight - h.clientHeight;
-            bar.style.transform = 'scaleX(' + (max > 0 ? h.scrollTop / max : 0) + ')';
+            var ratio = max > 0 ? Math.max(0, Math.min(1, h.scrollTop / max)) : 0;
+            bar.style.transform = 'scaleX(' + ratio + ')';
           };
-          if (!bar.__wired) {
-            bar.__wired = 1;
-            window.addEventListener(
-              'scroll',
-              function () {
-                if (!ticking) {
-                  ticking = true;
-                  requestAnimationFrame(update);
-                }
-              },
-              { passive: true }
-            );
-            window.addEventListener('resize', update, { passive: true });
-          }
+          var schedule = function () {
+            if (!frame) frame = requestAnimationFrame(update);
+          };
+          var options = { passive: true, signal: page.signal };
+          window.addEventListener('scroll', schedule, options);
+          window.addEventListener('resize', schedule, options);
+          var observer = 'ResizeObserver' in window ? new ResizeObserver(schedule) : null;
+          if (observer) observer.observe(document.body);
+          page.signal.addEventListener('abort', function () {
+            cancelAnimationFrame(frame);
+            if (observer) observer.disconnect();
+          }, { once: true });
           update();
         }
 
@@ -171,6 +177,7 @@ const pageTitle = title ? `${title} · ${siteInfo.title}` : siteInfo.title;
             },
             { rootMargin: '-12% 0px -72% 0px', threshold: 0 }
           );
+          page.signal.addEventListener('abort', function () { io.disconnect(); }, { once: true });
           heads.forEach(function (it) {
             it.h.__link = it.l;
             io.observe(it.h);
@@ -190,15 +197,22 @@ const pageTitle = title ? `${title} · ${siteInfo.title}` : siteInfo.title;
             btn.type = 'button';
             btn.className = 'copy-btn';
             btn.textContent = '复制';
-            btn.addEventListener('click', function () {
-              navigator.clipboard.writeText(pre.innerText).then(function () {
+            var reset;
+            btn.setAttribute('aria-live', 'polite');
+            btn.addEventListener('click', async function () {
+              clearTimeout(reset);
+              try {
+                await navigator.clipboard.writeText(pre.innerText);
                 btn.textContent = '已复制';
                 btn.classList.add('is-copied');
-                setTimeout(function () {
-                  btn.textContent = '复制';
-                  btn.classList.remove('is-copied');
-                }, 1600);
-              });
+              } catch {
+                btn.textContent = '请手动复制';
+                btn.classList.remove('is-copied');
+              }
+              reset = setTimeout(function () {
+                btn.textContent = '复制';
+                btn.classList.remove('is-copied');
+              }, 1600);
             });
             wrap.appendChild(btn);
           });
@@ -303,7 +317,8 @@ const pageTitle = title ? `${title} · ${siteInfo.title}` : siteInfo.title;
             t.addEventListener('click', function (e) {
               e.preventDefault();
               select(t, true);
-              history.replaceState(null, '', '#' + t.getAttribute('aria-controls'));
+              // 保留 ClientRouter 维护的历史索引和滚动位置，否则从日记后退只会更改地址。
+              history.replaceState(history.state, '', '#' + t.getAttribute('aria-controls'));
             });
             t.addEventListener('keydown', function (e) {
               var i = tabs.indexOf(t);
@@ -324,7 +339,8 @@ const pageTitle = title ? `${title} · ${siteInfo.title}` : siteInfo.title;
 
           /* 带 hash 进来：#m-… 直达对应月份；#e-… 落回某一篇并点亮它所在的月份 */
           var target = null;
-          var h = decodeURIComponent(location.hash || '');
+          var h = location.hash || '';
+          try { h = decodeURIComponent(h); } catch (_) { h = ''; }
           tabs.forEach(function (t) {
             if (h === '#' + t.getAttribute('aria-controls')) target = t;
           });
@@ -346,10 +362,11 @@ const pageTitle = title ? `${title} · ${siteInfo.title}` : siteInfo.title;
             function () {
               move(nav.querySelector('.months__tab.is-active'));
             },
-            { passive: true }
+            { passive: true, signal: page.signal }
           );
           if (document.fonts && document.fonts.ready) {
             document.fonts.ready.then(function () {
+              if (!nav.isConnected) return;
               var active = nav.querySelector('.months__tab.is-active');
               if (active) move(active);
             });
@@ -357,6 +374,9 @@ const pageTitle = title ? `${title} · ${siteInfo.title}` : siteInfo.title;
         }
 
         function initAll() {
+          if (mounted === document.body) return;
+          mounted = document.body;
+          page = new AbortController();
           setupReveals();
           countUp();
           setupProgress();
